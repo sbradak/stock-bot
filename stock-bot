@@ -1,0 +1,411 @@
+import requests
+import time
+from datetime import datetime
+
+# =========================
+# CONFIG
+# =========================
+TOKEN = "8631355894:AAF_UNQNmVhxDPAuPPcd4Kzr3BlCix8FSd0"
+CHAT_ID = "8255708997"
+
+# =========================
+# TELEGRAM
+# =========================
+def send(msg):
+
+    url = f"https://api.telegram.org/bot8631355894:AAF_UNQNmVhxDPAuPPcd4Kzr3BlCix8FSd0/sendMessage"
+
+    try:
+
+        requests.post(
+            url,
+            data={
+                "chat_id": CHAT_ID,
+                "text": msg
+            }
+        )
+
+        print("TERKIRIM:", msg)
+
+    except Exception as e:
+
+        print("Gagal kirim:", e)
+
+# =========================
+# AMBIL DATA
+# =========================
+def get_data(symbol):
+
+    url = f"https://query1.finance.yahoo.com/v8/finance/chart/{symbol}?interval=1d&range=3mo"
+
+    headers = {
+        "User-Agent": "Mozilla/5.0"
+    }
+
+    try:
+
+        r = requests.get(url, headers=headers)
+
+        if r.status_code != 200:
+            return None
+
+        data = r.json()
+
+        result = data["chart"]["result"][0]
+
+        quote = result["indicators"]["quote"][0]
+
+        opens  = quote["open"]
+        highs  = quote["high"]
+        lows   = quote["low"]
+        closes = quote["close"]
+        vols   = quote["volume"]
+
+        rows = []
+
+        for i in range(len(closes)):
+
+            if (
+                opens[i]  is not None and
+                highs[i]  is not None and
+                lows[i]   is not None and
+                closes[i] is not None and
+                vols[i]   is not None
+            ):
+
+                rows.append({
+                    "open": opens[i],
+                    "high": highs[i],
+                    "low": lows[i],
+                    "close": closes[i],
+                    "volume": vols[i]
+                })
+
+        if len(rows) < 25:
+            return None
+
+        return rows
+
+    except:
+
+        return None
+
+# =========================
+# HEIKIN ASHI
+# =========================
+def heikin_ashi(data):
+
+    ha = []
+
+    for i in range(len(data)):
+
+        o = data[i]["open"]
+        h = data[i]["high"]
+        l = data[i]["low"]
+        c = data[i]["close"]
+
+        ha_close = (o + h + l + c) / 4
+
+        if i == 0:
+
+            ha_open = (o + c) / 2
+
+        else:
+
+            ha_open = (
+                ha[i - 1]["open"] +
+                ha[i - 1]["close"]
+            ) / 2
+
+        ha_high = max(h, ha_open, ha_close)
+        ha_low  = min(l, ha_open, ha_close)
+
+        ha.append({
+            "open": ha_open,
+            "high": ha_high,
+            "low": ha_low,
+            "close": ha_close,
+            "volume": data[i]["volume"]
+        })
+
+    return ha
+
+# =========================
+# MA10
+# =========================
+def ma(data, period=10):
+
+    closes = [x["close"] for x in data]
+
+    return sum(closes[-period:]) / period
+
+# =========================
+# VWAP
+# =========================
+def vwap(data):
+
+    total_pv = 0
+    total_vol = 0
+
+    for x in data[-10:]:
+
+        typical = (
+            x["high"] +
+            x["low"] +
+            x["close"]
+        ) / 3
+
+        total_pv += typical * x["volume"]
+        total_vol += x["volume"]
+
+    return total_pv / total_vol
+
+# =========================
+# STATE
+# =========================
+state = {}
+
+# =========================
+# CHECK SIGNAL
+# =========================
+def check_stock(symbol):
+
+    raw = get_data(symbol)
+
+    if not raw:
+        return
+
+    ha = heikin_ashi(raw)
+
+    last = ha[-1]
+    prev = ha[-2]
+
+    ma10 = ma(raw, 10)
+
+    vwap_now = vwap(raw[:-1] + [raw[-1]])
+    vwap_prev = vwap(raw[:-2] + [raw[-2]])
+
+    close_now = raw[-1]["close"]
+    close_prev = raw[-2]["close"]
+
+    # =====================
+    # FILTER HARGA
+    # =====================
+    if close_now < 65 or close_now > 4000:
+        return
+
+    # =====================
+    # BODY
+    # =====================
+    body = abs(
+        last["close"] -
+        last["open"]
+    )
+
+    candle_range = (
+        last["high"] -
+        last["low"]
+    )
+
+    lower_wick = min(
+        last["open"],
+        last["close"]
+    ) - last["low"]
+
+    strong_candle = (
+        candle_range > 0 and
+        body >= candle_range * 0.4
+    )
+
+    small_lower_wick = (
+        candle_range > 0 and
+        lower_wick <= candle_range * 0.3
+    )
+
+    higher_close = (
+        last["close"] >= prev["close"] * 0.99
+    )
+
+    # =====================
+    # KONDISI
+    # =====================
+    early_now = (
+
+        last["close"] > vwap_now and
+        higher_close and
+        close_now > ma10 * 0.99
+
+    )
+
+    buy_now = (
+
+        last["close"] > ma10 and
+        last["close"] > vwap_now and
+        strong_candle and
+        small_lower_wick and
+        higher_close
+
+    )
+
+    sell_now = (
+
+        close_prev > vwap_prev and
+        close_now < vwap_now
+
+    )
+
+    # =====================
+    # INIT STATE
+    # =====================
+    if symbol not in state:
+        state[symbol] = "NONE"
+
+    current_state = state[symbol]
+
+    # =====================
+    # EARLY
+    # =====================
+    if (
+        early_now and
+        current_state == "NONE"
+    ):
+
+        send(f"🟡 {symbol} EARLY")
+
+        print(symbol, "EARLY")
+
+        state[symbol] = "EARLY"
+
+    # =====================
+    # BUY
+    # =====================
+    elif (
+        buy_now and
+        current_state != "BUY"
+    ):
+
+        send(f"🟢 {symbol} BUY")
+
+        print(symbol, "BUY")
+
+        state[symbol] = "BUY"
+
+    # =====================
+    # SELL
+    # =====================
+    elif (
+        sell_now and
+        current_state == "BUY"
+    ):
+
+        send(f"🔴 {symbol} SELL")
+
+        print(symbol, "SELL")
+
+        state[symbol] = "SELL"
+
+    # =====================
+    # RESET
+    # =====================
+    elif (
+        not early_now and
+        not buy_now and
+        not sell_now
+    ):
+
+        state[symbol] = "NONE"
+
+# =========================
+# LIST SAHAM
+# =========================
+stocks = [
+
+    "ACES.JK","ADHI.JK","ADMR.JK","ADRO.JK",
+    "AGII.JK","AKRA.JK","AMMN.JK","AMRT.JK",
+    "ANTM.JK","ARTO.JK","ASII.JK","ASLC.JK",
+    "ASSA.JK","AUTO.JK","AVIA.JK","BBNI.JK",
+    "BBRI.JK","BBTN.JK","BJBR.JK","BJTM.JK",
+    "BKSL.JK","BRIS.JK","BRMS.JK","BSDE.JK",
+    "BTPS.JK","BUMI.JK","BUVA.JK","BIRD.JK",
+    "CMRY.JK","CPIN.JK","CTRA.JK","DGIK.JK",
+    "DMAS.JK","DOID.JK","DSSA.JK","ELSA.JK",
+    "EMTK.JK","ENRG.JK","ERAA.JK","ESSA.JK",
+    "EXCL.JK","GIAA.JK","GJTL.JK","GOTO.JK",
+    "HEAL.JK","HMSP.JK","HRUM.JK","ICBP.JK",
+    "INCO.JK","INDF.JK","INDY.JK","INKP.JK",
+    "INTP.JK","ISAT.JK","ITMG.JK","JPFA.JK",
+    "JSMR.JK","KETR.JK","KLBF.JK","LSIP.JK",
+    "MAIN.JK","MAPI.JK","MARK.JK","MCAS.JK",
+    "MDKA.JK","MEDC.JK","MIKA.JK","MINA.JK",
+    "MLPL.JK","MPMX.JK","MTDL.JK","MTEL.JK",
+    "MYOR.JK","NCKL.JK","PGAS.JK","PGEO.JK",
+    "PNLF.JK","PTBA.JK","PTPP.JK","PWON.JK",
+    "RAJA.JK","RMKE.JK","SCMA.JK","SIDO.JK",
+    "SMDR.JK","SMGR.JK","SMSM.JK","SMRA.JK",
+    "SOLA.JK","SRTG.JK","SSIA.JK","TBIG.JK",
+    "TBLA.JK","TINS.JK","TKIM.JK","TLKM.JK",
+    "TMAS.JK","TOBA.JK","TOTL.JK","TOWR.JK",
+    "TPIA.JK","TRIN.JK","ULTJ.JK","UNTR.JK",
+    "UNVR.JK","WIKA.JK","WSKT.JK"
+
+]
+
+# =========================
+# RUN SCAN
+# =========================
+def run_scan():
+
+    print("SCAN MULAI")
+
+    send("🚀 START SCAN")
+
+    for s in stocks:
+
+        check_stock(s)
+
+        time.sleep(1)
+
+    send("✅ SCAN SELESAI")
+
+    print("SCAN SELESAI")
+
+# =========================
+# BOT LOOP
+# =========================
+print("BOT AKTIF 🔥")
+
+# MANUAL SCAN SAAT START
+run_scan()
+
+last_scan = ""
+
+while True:
+
+    now = datetime.now()
+
+    weekday = now.weekday()
+
+    current_time = now.strftime("%H:%M")
+
+    current_minute = now.minute
+
+    # SENIN - JUMAT
+    if weekday <= 4:
+
+        # JAM MARKET
+        if (
+            current_time >= "08:58" and
+            current_time <= "17:00"
+        ):
+
+            # SCAN TIAP 15 MENIT
+            if (
+                current_minute % 15 == 0 and
+                current_time != last_scan
+            ):
+
+                run_scan()
+
+                last_scan = current_time
+
+    time.sleep(20)
